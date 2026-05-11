@@ -1,0 +1,222 @@
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: drawingpad
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: drawingpad
+  namespace: drawingpad
+  labels:
+    app: drawingpad
+spec:
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: drawingpad
+  template:
+    metadata:
+      labels:
+        app: drawingpad
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+    spec:
+      # Restart policy - automatically restart on crashes
+      restartPolicy: Always
+      
+      # Termination grace period
+      terminationGracePeriodSeconds: 30
+      
+      containers:
+      - name: drawingpad
+        image: drawingpad:latest
+        imagePullPolicy: Never  # Use local image built by k3d
+        
+        stdin: true
+        tty: true
+        
+        ports:
+        - name: http
+          containerPort: 1234
+          protocol: TCP
+        
+        # Resource limits and requests
+        resources:
+          requests:
+            memory: "128Mi"
+            cpu: "100m"
+          limits:
+            memory: "256Mi"  # OOMKilled and restarted if exceeded
+            cpu: "500m"
+        
+        # Environment variables
+        env:
+        - name: DEBUG
+          value: "0"
+        
+        # Liveness probe - restart if unresponsive
+        livenessProbe:
+          httpGet:
+            path: /
+            port: http
+          initialDelaySeconds: 10
+          periodSeconds: 30
+          timeoutSeconds: 5
+          failureThreshold: 3
+        
+        # Readiness probe - mark as ready when responsive
+        readinessProbe:
+          httpGet:
+            path: /
+            port: http
+          initialDelaySeconds: 5
+          periodSeconds: 10
+          timeoutSeconds: 3
+          failureThreshold: 2
+        
+        # Volume mounts
+        volumeMounts:
+        - name: data
+          mountPath: /app/dat
+        
+        # Lifecycle hooks
+        lifecycle:
+          preStop:
+            exec:
+              command: ["/bin/sh", "-c", "sleep 5"]
+      
+      # Volumes
+      volumes:
+      - name: data
+        emptyDir:
+          sizeLimit: 256Mi
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: drawingpad
+  namespace: drawingpad
+  labels:
+    app: drawingpad
+spec:
+  type: ClusterIP
+  selector:
+    app: drawingpad
+  ports:
+  - name: http
+    port: 80
+    targetPort: http
+    protocol: TCP
+
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: drawingpad-restart-every-other-day
+  namespace: drawingpad
+spec:
+  # Runs at 2 AM every other day (0 2 */2 * *)
+  schedule: "0 2 */2 * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      backoffLimit: 3
+      template:
+        spec:
+          serviceAccountName: drawingpad-controller
+          containers:
+          - name: kubectl
+            image: bitnami/kubectl:latest
+            command:
+            - /bin/sh
+            - -c
+            - |
+              # Get the current pod
+              POD=$(kubectl get pods -n drawingpad -l app=drawingpad -o jsonpath='{.items[0].metadata.name}')
+              if [ -z "$POD" ]; then
+                echo "No running pod found"
+                exit 1
+              fi
+              echo "Restarting pod: $POD"
+              # Delete the pod to trigger restart
+              kubectl delete pod $POD -n drawingpad
+              echo "Pod restart initiated"
+          restartPolicy: OnFailure
+  
+  # Alternative: Use suspend to temporarily disable if needed
+  suspend: false
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: drawingpad-controller
+  namespace: drawingpad
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: drawingpad-controller
+  namespace: drawingpad
+rules:
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list", "delete"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: drawingpad-controller
+  namespace: drawingpad
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: drawingpad-controller
+subjects:
+- kind: ServiceAccount
+  name: drawingpad-controller
+  namespace: drawingpad
+
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: drawingpad
+  namespace: drawingpad
+  annotations:
+    cert-manager.io/cluster-issuer: "letsencrypt-prod"
+    traefik.ingress.kubernetes.io/router.entrypoints: "websecure"
+    traefik.ingress.kubernetes.io/router.tls: "true"
+  labels:
+    app: drawingpad
+spec:
+  ingressClassName: traefik
+  tls:
+  - hosts:
+    - whiteboard.relics.devya.sh
+    secretName: drawingpad-tls
+  rules:
+  - host: whiteboard.relics.devya.sh
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: drawingpad
+            port:
+              number: 80
